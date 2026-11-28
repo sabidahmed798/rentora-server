@@ -40,24 +40,6 @@ app.get("/users", async (req, res) => {
 
 //product related apis 
 
-app.get('/product', async (req, res) =>{
-  const cursor = products.find()
-  const result = await cursor.toArray();
-  res.send(result);
-})
-
-app.post("/product", (req, res) => {
-  const product = req.body;
-  products.insertOne(product)
-    .then((result) => {
-      res.status(201).send(result);
-    })
-    .catch((err) => {
-      console.error("Failed to insert product:", err);
-      res.status(500).json({ error: "Failed to create product" });
-    });
-})
-
 
 app.listen(PORT, () => {
     console.log(`Server is running on port ${PORT}`);
