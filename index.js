@@ -2,6 +2,8 @@ import express from "express";
 import cors from "cors";
 import { MongoClient, ObjectId } from 'mongodb';
 import 'dotenv/config'
+import Stripe from "stripe";
+const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
 
 const app = express();
 const PORT = process.env.PORT || 5000;
@@ -28,6 +30,8 @@ const connectedClient = await connectToMongoDB();
 const db = connectedClient.db("rentora");
 const users = db.collection("user");
 const products = db.collection("product");
+const rentals = db.collection("rental");
+const paymentCollection = db.collection("payment");
 
 app.get("/", (req, res) => {
     res.send("rentora server is running");
@@ -106,6 +110,144 @@ app.delete('/product/:id', async (req, res) => {
     res.status(500).json({ error: "Failed to delete product" });
   }
 })
+
+//booking related apis
+// A booking is written first as `unpaid`, then flipped to `paid` by the
+// client's /success page once Stripe reports the checkout as paid.
+
+const rentalStatuses = ["pending", "confirmed", "completed", "cancelled"];
+const paymentStatuses = ["unpaid", "paid"];
+
+app.post("/rental", async (req, res) => {
+  const rental = req.body ?? {};
+  const now = new Date().toISOString();
+
+  // Spread last so a client cannot overwrite the defaults we own, but also
+  // cannot lose the fields it does send (they are stored verbatim).
+  const doc = {
+    status: "pending",
+    paymentStatus: "unpaid",
+    ...rental,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  try {
+    const result = await rentals.insertOne(doc);
+    res.status(201).send({ _id: result.insertedId, ...doc });
+  } catch (err) {
+    console.error("Failed to insert rental:", err);
+    res.status(500).json({ error: "Failed to create booking" });
+  }
+});
+
+app.get("/rental", async (req, res) => {
+  try {
+    const result = await rentals.find().sort({ createdAt: -1, _id: -1 }).toArray();
+    res.send(result);
+  } catch (err) {
+    console.error("Failed to load rentals:", err);
+    res.status(500).json({ error: "Failed to load bookings" });
+  }
+});
+
+app.patch("/rental/:id", async (req, res) => {
+  const id = req.params.id;
+  // _id is stored as an ObjectId; passing the raw string never matches.
+  const query = ObjectId.isValid(id) ? { _id: new ObjectId(id) } : { _id: id };
+
+  // Only the lifecycle fields are updatable — everything else is a snapshot
+  // of the listing taken when the booking was made.
+  const updates = {};
+  if (rentalStatuses.includes(req.body?.status)) updates.status = req.body.status;
+  if (paymentStatuses.includes(req.body?.paymentStatus)) {
+    updates.paymentStatus = req.body.paymentStatus;
+  }
+
+  if (Object.keys(updates).length === 0) {
+    return res.status(400).json({ error: "Nothing to update" });
+  }
+
+  try {
+    const result = await rentals.updateOne(query, {
+      $set: { ...updates, updatedAt: new Date().toISOString() },
+    });
+
+    if (result.matchedCount === 0) {
+      return res.status(404).json({ error: "Booking not found" });
+    }
+
+    res.send(result);
+  } catch (err) {
+    console.error("Failed to update rental:", err);
+    res.status(500).json({ error: "Failed to update booking" });
+  }
+});
+
+// Payments Related APIs
+app.post("/payments/checkout-verify", async (req, res) => {
+const { sessionId } = req.body;
+if (!sessionId) {
+return res.send({
+success: false,
+message: "Session ID is required",
+});
+}
+const {
+status,
+payment_status,
+customer_email,
+metadata,
+payment_intent,
+} = await stripe.checkout.sessions.retrieve(sessionId);
+// 1. Check if this is a used session
+// 2. Check if the session ID belongs to the currently logged-in user
+// 3. Insert sessionId into the payment Collection
+// 4. Update user information as a premium user
+if (status === "complete" && payment_status === "paid") {
+const sessionQuery = { sessionId };
+const existingPayment = await paymentCollection.findOne(sessionQuery);
+if (existingPayment) {
+return res.send({
+success: false,
+message: "Payment already verified",
+});
+}
+const payment = {
+sessionId,
+status,
+payment_status,
+customer_email,
+userId: metadata.userId,
+payment_date: new Date(),
+payment_intent,
+};
+
+const result = await paymentCollection.insertOne(payment);
+// Update the user table
+const query = {
+_id: new ObjectId(metadata.userId),
+};
+console.log("Updating user to premium:", query);
+const updatedDoc = {
+$set: {
+premium: true,
+},
+};
+const updateResult = await users.updateOne(query, updatedDoc);
+res.send({
+success: true,
+result,
+updateResult,
+});
+return;
+}
+res.send({
+success: false,
+message: "Payment verification failed",
+});
+});
+//payment related apis end
 
 app.listen(PORT, () => {
     console.log(`Server is running on port ${PORT}`);
